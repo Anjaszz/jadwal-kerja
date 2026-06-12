@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo, useRef } from "react";
+import { supabase } from "@/lib/supabase";
 
 // Shift type interface with hex codes for guaranteed color rendering
 interface ShiftType {
@@ -163,6 +164,8 @@ export default function Home() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [shiftTypes, setShiftTypes] = useState<ShiftType[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+  const [isSupabaseMode, setIsSupabaseMode] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
   
   // Custom Shift Creator states
   const [showShiftCreator, setShowShiftCreator] = useState(false);
@@ -180,43 +183,116 @@ export default function Home() {
 
   const editInputRef = useRef<HTMLInputElement>(null);
 
-  // Initialize data on component mount
+  // Initialize data on component mount (detect environment)
   useEffect(() => {
-    const savedEmployees = localStorage.getItem("schedule_employees");
-    const savedShifts = localStorage.getItem("schedule_shift_types");
+    const dbUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const dbKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    const hasSupabase = dbUrl && dbUrl !== "" && dbKey && dbKey !== "";
 
-    if (savedEmployees) {
-      setEmployees(JSON.parse(savedEmployees));
-    } else {
-      setEmployees(INITIAL_EMPLOYEES);
+    async function initData() {
+      if (hasSupabase) {
+        try {
+          // 1. Fetch shift types from Supabase
+          const { data: shifts, error: shiftErr } = await supabase
+            .from("shift_types")
+            .select("*");
+          
+          // 2. Fetch employees from Supabase ordered by created_at and id
+          const { data: emps, error: empErr } = await supabase
+            .from("employees")
+            .select("*")
+            .order("created_at", { ascending: true })
+            .order("id", { ascending: true });
+
+          if (shiftErr || empErr) {
+            console.warn("Gagal terhubung dengan Supabase API, menggunakan LocalStorage fallback:", shiftErr || empErr);
+            loadLocalFallback();
+            return;
+          }
+
+          setIsSupabaseMode(true);
+
+          if (shifts && shifts.length > 0) {
+            const mappedShifts: ShiftType[] = shifts.map((s: any) => ({
+              id: s.id,
+              label: s.label,
+              bgHex: s.bg_hex,
+              textHex: s.text_hex,
+              borderHex: s.border_hex,
+              printClass: s.print_class
+            }));
+            setShiftTypes(mappedShifts);
+          } else {
+            // Seed default shifts to Supabase
+            const dbShifts = DEFAULT_SHIFT_TYPES.map((s) => ({
+              id: s.id,
+              label: s.label,
+              bg_hex: s.bgHex,
+              text_hex: s.textHex,
+              border_hex: s.borderHex,
+              print_class: s.printClass
+            }));
+            await supabase.from("shift_types").insert(dbShifts);
+            setShiftTypes(DEFAULT_SHIFT_TYPES);
+          }
+
+          if (emps && emps.length > 0) {
+            setEmployees(emps);
+          } else {
+            // Seed default employees to Supabase
+            await supabase.from("employees").insert(INITIAL_EMPLOYEES);
+            setEmployees(INITIAL_EMPLOYEES);
+          }
+        } catch (err) {
+          console.warn("Koneksi Supabase error, menggunakan LocalStorage fallback:", err);
+          loadLocalFallback();
+        } finally {
+          setIsLoading(false);
+        }
+      } else {
+        loadLocalFallback();
+        setIsLoading(false);
+      }
     }
 
-    if (savedShifts) {
-      try {
-        const parsed = JSON.parse(savedShifts);
-        // Schema migration check: if the first loaded shift doesn't have bgHex, discard it and load defaults
-        if (parsed.length > 0 && parsed[0].bgHex !== undefined) {
-          setShiftTypes(parsed);
-        } else {
+    function loadLocalFallback() {
+      setIsSupabaseMode(false);
+      const savedEmployees = localStorage.getItem("schedule_employees");
+      const savedShifts = localStorage.getItem("schedule_shift_types");
+
+      if (savedEmployees) {
+        setEmployees(JSON.parse(savedEmployees));
+      } else {
+        setEmployees(INITIAL_EMPLOYEES);
+      }
+
+      if (savedShifts) {
+        try {
+          const parsed = JSON.parse(savedShifts);
+          if (parsed.length > 0 && parsed[0].bgHex !== undefined) {
+            setShiftTypes(parsed);
+          } else {
+            setShiftTypes(DEFAULT_SHIFT_TYPES);
+          }
+        } catch (err) {
           setShiftTypes(DEFAULT_SHIFT_TYPES);
-          localStorage.setItem("schedule_shift_types", JSON.stringify(DEFAULT_SHIFT_TYPES));
         }
-      } catch (err) {
+      } else {
         setShiftTypes(DEFAULT_SHIFT_TYPES);
       }
-    } else {
-      setShiftTypes(DEFAULT_SHIFT_TYPES);
     }
+
+    initData();
   }, []);
 
-  // Save to localStorage when state changes
+  // Save to localStorage (Local mode fallback only)
   const saveState = (updatedEmployees: Employee[], updatedShifts: ShiftType[]) => {
     localStorage.setItem("schedule_employees", JSON.stringify(updatedEmployees));
     localStorage.setItem("schedule_shift_types", JSON.stringify(updatedShifts));
   };
 
   // Add Employee
-  const handleAddEmployee = () => {
+  const handleAddEmployee = async () => {
     const newId = `emp-${Date.now()}`;
     const newEmp: Employee = {
       id: newId,
@@ -227,9 +303,19 @@ export default function Home() {
       }, {} as { [key: string]: string })
     };
 
+    if (isSupabaseMode) {
+      const { error } = await supabase.from("employees").insert([newEmp]);
+      if (error) {
+        alert("Gagal menambahkan karyawan ke Supabase: " + error.message);
+        return;
+      }
+    }
+
     const updated = [...employees, newEmp];
     setEmployees(updated);
-    saveState(updated, shiftTypes);
+    if (!isSupabaseMode) {
+      saveState(updated, shiftTypes);
+    }
 
     // Auto-open edit mode for the newly added employee
     setActiveNameEdit(newId);
@@ -243,19 +329,40 @@ export default function Home() {
   };
 
   // Delete Employee
-  const handleDeleteEmployee = (id: string) => {
+  const handleDeleteEmployee = async (id: string) => {
     if (confirm("Apakah Anda yakin ingin menghapus karyawan ini?")) {
+      if (isSupabaseMode) {
+        const { error } = await supabase.from("employees").delete().eq("id", id);
+        if (error) {
+          alert("Gagal menghapus karyawan dari Supabase: " + error.message);
+          return;
+        }
+      }
+
       const updated = employees.filter((emp) => emp.id !== id);
       setEmployees(updated);
-      saveState(updated, shiftTypes);
+      if (!isSupabaseMode) {
+        saveState(updated, shiftTypes);
+      }
       setActiveNameEdit(null);
     }
   };
 
   // Save Employee Name Change
-  const handleSaveName = (id: string) => {
+  const handleSaveName = async (id: string) => {
     const trimmed = tempNameText.trim().toUpperCase();
     if (!trimmed) return;
+
+    if (isSupabaseMode) {
+      const { error } = await supabase
+        .from("employees")
+        .update({ name: trimmed })
+        .eq("id", id);
+      if (error) {
+        alert("Gagal menyimpan nama ke Supabase: " + error.message);
+        return;
+      }
+    }
 
     const updated = employees.map((emp) => {
       if (emp.id === id) {
@@ -265,52 +372,103 @@ export default function Home() {
     });
 
     setEmployees(updated);
-    saveState(updated, shiftTypes);
+    if (!isSupabaseMode) {
+      saveState(updated, shiftTypes);
+    }
     setActiveNameEdit(null);
   };
 
   // Update a single cell's shift
-  const handleUpdateShift = (employeeId: string, day: string, shiftId: string) => {
+  const handleUpdateShift = async (employeeId: string, day: string, shiftId: string) => {
+    const target = employees.find((e) => e.id === employeeId);
+    if (!target) return;
+
+    const updatedSchedule = { ...target.schedule, [day]: shiftId };
+
+    if (isSupabaseMode) {
+      const { error } = await supabase
+        .from("employees")
+        .update({ schedule: updatedSchedule })
+        .eq("id", employeeId);
+      if (error) {
+        alert("Gagal memperbarui shift ke Supabase: " + error.message);
+        return;
+      }
+    }
+
     const updated = employees.map((emp) => {
       if (emp.id === employeeId) {
-        return {
-          ...emp,
-          schedule: {
-            ...emp.schedule,
-            [day]: shiftId
-          }
-        };
+        return { ...emp, schedule: updatedSchedule };
       }
       return emp;
     });
 
     setEmployees(updated);
-    saveState(updated, shiftTypes);
+    if (!isSupabaseMode) {
+      saveState(updated, shiftTypes);
+    }
     setActiveShiftDropdown(null);
   };
 
   // Reset to default settings
-  const handleResetData = () => {
+  const handleResetData = async () => {
     if (confirm("Apakah Anda yakin ingin meriset jadwal ke data awal? Semua perubahan kustom Anda akan terhapus.")) {
+      if (isSupabaseMode) {
+        // Clear all and re-insert initial values
+        const { error: delEmpErr } = await supabase.from("employees").delete().neq("id", "");
+        const { error: insEmpErr } = await supabase.from("employees").insert(INITIAL_EMPLOYEES);
+
+        const { error: delShiftErr } = await supabase.from("shift_types").delete().neq("id", "");
+        
+        const dbShifts = DEFAULT_SHIFT_TYPES.map((s) => ({
+          id: s.id,
+          label: s.label,
+          bg_hex: s.bgHex,
+          text_hex: s.textHex,
+          border_hex: s.borderHex,
+          print_class: s.printClass
+        }));
+        const { error: insShiftErr } = await supabase.from("shift_types").insert(dbShifts);
+
+        if (delEmpErr || insEmpErr || delShiftErr || insShiftErr) {
+          alert("Gagal meriset data Supabase. Pastikan RLS dinonaktifkan atau diizinkan.");
+          return;
+        }
+
+        setShiftTypes(DEFAULT_SHIFT_TYPES);
+      }
+
       setEmployees(INITIAL_EMPLOYEES);
-      setShiftTypes(DEFAULT_SHIFT_TYPES);
-      localStorage.setItem("schedule_employees", JSON.stringify(INITIAL_EMPLOYEES));
-      localStorage.setItem("schedule_shift_types", JSON.stringify(DEFAULT_SHIFT_TYPES));
+      if (!isSupabaseMode) {
+        setShiftTypes(DEFAULT_SHIFT_TYPES);
+        localStorage.setItem("schedule_employees", JSON.stringify(INITIAL_EMPLOYEES));
+        localStorage.setItem("schedule_shift_types", JSON.stringify(DEFAULT_SHIFT_TYPES));
+      }
     }
   };
 
   // Clear all data
-  const handleClearAll = () => {
+  const handleClearAll = async () => {
     if (confirm("Apakah Anda yakin ingin menghapus seluruh daftar karyawan?")) {
+      if (isSupabaseMode) {
+        const { error } = await supabase.from("employees").delete().neq("id", "");
+        if (error) {
+          alert("Gagal menghapus data dari Supabase: " + error.message);
+          return;
+        }
+      }
+
       setEmployees([]);
-      saveState([], shiftTypes);
+      if (!isSupabaseMode) {
+        saveState([], shiftTypes);
+      }
     }
   };
 
   // Randomize schedule for all employees matching the rules:
   // - Exactly 4 days working, 3 days OFF
   // - Working days must contain at least 1 PAGI and 1 MALAM (no full PAGI or full MALAM)
-  const handleRandomizeSchedule = () => {
+  const handleRandomizeSchedule = async () => {
     const updatedEmployees = employees.map((emp) => {
       // 1. Shuffle the 7 days of the week
       const shuffledDays = [...DAYS].sort(() => Math.random() - 0.5);
@@ -345,12 +503,30 @@ export default function Home() {
       };
     });
 
+    if (isSupabaseMode) {
+      // Bulk update schedules in Supabase
+      const promises = updatedEmployees.map((emp) =>
+        supabase
+          .from("employees")
+          .update({ schedule: emp.schedule })
+          .eq("id", emp.id)
+      );
+      const results = await Promise.all(promises);
+      const failed = results.find((r) => r.error);
+      if (failed) {
+        alert("Gagal melakukan pengacakan jadwal di Supabase: " + failed.error?.message);
+        return;
+      }
+    }
+
     setEmployees(updatedEmployees);
-    saveState(updatedEmployees, shiftTypes);
+    if (!isSupabaseMode) {
+      saveState(updatedEmployees, shiftTypes);
+    }
   };
 
   // Create new Custom Shift Type
-  const handleCreateShiftType = (e: React.FormEvent) => {
+  const handleCreateShiftType = async (e: React.FormEvent) => {
     e.preventDefault();
     const id = newShiftLabel.trim().toUpperCase().replace(/\s+/g, "_");
     if (!id || shiftTypes.some((s) => s.id === id)) {
@@ -368,22 +544,44 @@ export default function Home() {
       printClass: preset.printClass
     };
 
+    if (isSupabaseMode) {
+      const dbShift = {
+        id: newShift.id,
+        label: newShift.label,
+        bg_hex: newShift.bgHex,
+        text_hex: newShift.textHex,
+        border_hex: newShift.borderHex,
+        print_class: newShift.printClass
+      };
+      const { error } = await supabase.from("shift_types").insert([dbShift]);
+      if (error) {
+        alert("Gagal menambahkan shift ke Supabase: " + error.message);
+        return;
+      }
+    }
+
     const updatedShifts = [...shiftTypes, newShift];
     setShiftTypes(updatedShifts);
-    saveState(employees, updatedShifts);
+    if (!isSupabaseMode) {
+      saveState(employees, updatedShifts);
+    }
 
     setNewShiftLabel("");
     setShowShiftCreator(false);
   };
 
   // Delete a custom shift type
-  const handleDeleteShiftType = (shiftId: string) => {
+  const handleDeleteShiftType = async (shiftId: string) => {
     if (["PAGI", "MALAM", "OFF"].includes(shiftId)) {
       alert("Shift utama (PAGI, MALAM, OFF) tidak dapat dihapus.");
       return;
     }
 
-    if (confirm(`Apakah Anda yakin ingin menghapus shift ${shiftId}? Karyawan dengan shift ini akan otomatis diubah ke OFF.`)) {
+    if (
+      confirm(
+        `Apakah Anda yakin ingin menghapus shift ${shiftId}? Karyawan dengan shift ini akan otomatis diubah ke OFF.`
+      )
+    ) {
       const updatedShifts = shiftTypes.filter((s) => s.id !== shiftId);
       const updatedEmployees = employees.map((emp) => {
         const newSchedule = { ...emp.schedule };
@@ -395,9 +593,24 @@ export default function Home() {
         return { ...emp, schedule: newSchedule };
       });
 
+      if (isSupabaseMode) {
+        const { error: delShiftErr } = await supabase.from("shift_types").delete().eq("id", shiftId);
+        if (delShiftErr) {
+          alert("Gagal menghapus shift di Supabase: " + delShiftErr.message);
+          return;
+        }
+
+        const promises = updatedEmployees.map((emp) =>
+          supabase.from("employees").update({ schedule: emp.schedule }).eq("id", emp.id)
+        );
+        await Promise.all(promises);
+      }
+
       setShiftTypes(updatedShifts);
       setEmployees(updatedEmployees);
-      saveState(updatedEmployees, updatedShifts);
+      if (!isSupabaseMode) {
+        saveState(updatedEmployees, updatedShifts);
+      }
     }
   };
 
@@ -496,6 +709,26 @@ export default function Home() {
       {/* Main Container */}
       <div className="w-full max-w-7xl flex flex-col gap-4 md:gap-6 print-container">
         
+        {/* Supabase Connection Alert / Banner */}
+        {!isLoading && !isSupabaseMode && (
+          <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs text-blue-700 font-semibold no-print shadow-sm">
+            <div className="flex items-center gap-2">
+              <svg className="w-5 h-5 text-blue-500 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+              <span>Mode Lokal Aktif: Silakan isi kredensial di berkas <code className="bg-blue-100/80 px-1.5 py-0.5 rounded text-blue-800 font-mono">.env.local</code> untuk menyambungkan ke Supabase Cloud Database secara real-time.</span>
+            </div>
+          </div>
+        )}
+        {!isLoading && isSupabaseMode && (
+          <div className="bg-emerald-50 border border-emerald-250 rounded-xl p-3.5 flex items-center gap-2 text-xs text-emerald-700 font-semibold no-print shadow-sm">
+            <svg className="w-5 h-5 text-emerald-500 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+            </svg>
+            <span>Terhubung dengan Supabase Cloud Database secara real-time!</span>
+          </div>
+        )}
+
         {/* Header Section */}
         <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 glass-panel p-4 md:p-6 rounded-xl border border-slate-200">
           <div>
@@ -713,179 +946,196 @@ export default function Home() {
           )}
 
           <div className="overflow-x-auto custom-scrollbar">
-            <table className="w-full min-w-[850px] border-collapse text-left text-sm text-slate-700">
-              
-              {/* Table Header */}
-              <thead>
-                <tr className="bg-[#1e3a8a] text-white border-b border-blue-900">
-                  {/* Frozen Header Column on mobile */}
-                  <th className="py-3.5 px-5 font-bold tracking-wider w-[180px] border-r border-[#1e3a8a]/20 sticky left-0 bg-[#1e3a8a] z-20 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.15)]">
-                    NAMA TIM
-                  </th>
-                  {DAYS.map((day) => (
-                    <th key={day} className="py-3.5 px-2 font-bold text-center tracking-wider w-[100px] border-r border-[#1e3a8a]/20 last:border-r-0">
-                      {day}
+            {isLoading ? (
+              <div className="py-24 text-center text-slate-400 font-bold text-sm animate-pulse">
+                Menghubungkan ke Database...
+              </div>
+            ) : (
+              <table className="w-full min-w-[850px] border-collapse text-left text-sm text-slate-700">
+                
+                {/* Table Header */}
+                <thead>
+                  <tr className="bg-[#1e3a8a] text-white border-b border-blue-900">
+                    {/* Frozen Header Column on mobile */}
+                    <th className="py-3.5 px-5 font-bold tracking-wider w-[180px] border-r border-[#1e3a8a]/20 sticky left-0 bg-[#1e3a8a] z-20 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.15)]">
+                      NAMA TIM
                     </th>
-                  ))}
-                </tr>
-              </thead>
-
-              {/* Table Body */}
-              <tbody className="divide-y divide-slate-200 bg-white">
-                {filteredEmployees.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="py-12 text-center text-slate-400">
-                      {searchQuery ? "Tidak ada karyawan yang cocok dengan pencarian." : "Belum ada karyawan. Klik 'Tambah Karyawan' untuk memulai."}
-                    </td>
+                    {DAYS.map((day) => (
+                      <th key={day} className="py-3.5 px-2 font-bold text-center tracking-wider w-[100px] border-r border-[#1e3a8a]/20 last:border-r-0">
+                        {day}
+                      </th>
+                    ))}
                   </tr>
-                ) : (
-                  filteredEmployees.map((emp) => (
-                    <tr
-                      key={emp.id}
-                      className="hover:bg-slate-50/50 transition-all group"
-                    >
-                      {/* Frozen Name Column on mobile */}
-                      <td className="py-3 px-5 font-bold border-r border-slate-200 relative select-none sticky left-0 bg-white group-hover:bg-slate-50/60 transition-colors z-20 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.05)]">
-                        {activeNameEdit === emp.id ? (
-                          /* Rename overlay / input */
-                          <div className="absolute inset-0 bg-white z-40 px-3 flex items-center justify-between gap-1.5 border-r border-slate-200">
-                            <input
-                              ref={editInputRef}
-                              type="text"
-                              value={tempNameText}
-                              onChange={(e) => setTempNameText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") handleSaveName(emp.id);
-                                if (e.key === "Escape") setActiveNameEdit(null);
-                              }}
-                              className="w-full px-2.5 py-1 border border-blue-500 rounded-lg bg-slate-50 text-slate-900 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-blue-500"
-                            />
-                            <div className="flex items-center gap-0.5">
-                              {/* Confirm checkmark */}
-                              <button
-                                onClick={() => handleSaveName(emp.id)}
-                                className="p-1 text-emerald-600 hover:bg-emerald-50 rounded-md transition-colors"
-                                title="Simpan"
-                              >
-                                <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                                </svg>
-                              </button>
-                              {/* Delete Employee button */}
-                              <button
-                                onClick={() => handleDeleteEmployee(emp.id)}
-                                className="p-1 text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
-                                title="Hapus Karyawan"
-                              >
-                                <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                                </svg>
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          /* Interactive employee name */
-                          <div
-                            onClick={() => openNameEdit(emp.id, emp.name)}
-                            className="flex items-center justify-between cursor-pointer text-slate-800 hover:text-blue-600 select-none group/name"
-                          >
-                            <span className="uppercase tracking-wide text-xs font-extrabold py-1.5">
-                              {emp.name}
-                            </span>
-                            <span className="opacity-0 group-hover/name:opacity-100 transition-opacity p-1 text-slate-400">
-                              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-                                <path strokeLinecap="round" strokeLinejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                              </svg>
-                            </span>
-                          </div>
-                        )}
+                </thead>
+
+                {/* Table Body */}
+                <tbody className="divide-y divide-slate-200 bg-white">
+                  {filteredEmployees.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-slate-400">
+                        {searchQuery ? "Tidak ada karyawan yang cocok dengan pencarian." : "Belum ada karyawan. Klik 'Tambah Karyawan' untuk memulai."}
                       </td>
+                    </tr>
+                  ) : (
+                    filteredEmployees.map((emp) => {
+                      const rowIndex = filteredEmployees.findIndex((e) => e.id === emp.id);
+                      // Open upward for the bottom two rows to prevent overflow clipping
+                      const isBottomRow = filteredEmployees.length > 2 && rowIndex >= filteredEmployees.length - 2;
 
-                      {/* Day Columns */}
-                      {DAYS.map((day) => {
-                        const shiftId = emp.schedule[day] || "OFF";
-                        const shift = shiftTypes.find((s) => s.id === shiftId) || {
-                          id: shiftId,
-                          label: shiftId,
-                          bgHex: "#ffffff",
-                          textHex: "#64748b",
-                          borderHex: "#cbd5e1",
-                          printClass: ""
-                        };
-
-                        const isDropdownOpen =
-                          activeShiftDropdown?.employeeId === emp.id &&
-                          activeShiftDropdown?.day === day;
-
-                        return (
-                          <td
-                            key={day}
-                            className="p-1.5 text-center align-middle border-r border-slate-200 last:border-r-0 relative"
-                          >
-                            {/* Interactive cell container with guaranteed inline styles */}
-                            <div
-                              onClick={() =>
-                                setActiveShiftDropdown(
-                                  isDropdownOpen ? null : { employeeId: emp.id, day }
-                                )
-                              }
-                              style={{
-                                backgroundColor: shift.bgHex,
-                                color: shift.textHex,
-                                borderColor: shift.borderHex
-                              }}
-                              className={`mx-auto w-[92px] py-2.5 rounded-lg border text-[11px] uppercase tracking-wider text-center cursor-pointer transition-all duration-100 select-none font-black shadow-sm hover:scale-[1.02] active:scale-[0.98] ${
-                                shift.printClass
-                              } ${
-                                isDropdownOpen ? "ring-2 ring-blue-500 shadow-md scale-[1.02]" : ""
-                              }`}
-                            >
-                              {shift.label}
-                            </div>
-
-                            {/* Dropdown Overlay Menu */}
-                            {isDropdownOpen && (
-                              <div className="absolute left-1/2 -translate-x-1/2 top-[calc(100%+2px)] w-[120px] bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-40 no-print animate-fade-in">
-                                {shiftTypes.map((opt) => (
+                      return (
+                        <tr
+                          key={emp.id}
+                          className="hover:bg-slate-50/50 transition-all group"
+                        >
+                          {/* Frozen Name Column on mobile */}
+                          <td className="py-3 px-5 font-bold border-r border-slate-200 relative select-none sticky left-0 bg-white group-hover:bg-slate-50/60 transition-colors z-20 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.05)]">
+                            {activeNameEdit === emp.id ? (
+                              /* Rename overlay / input */
+                              <div className="absolute inset-0 bg-white z-40 px-3 flex items-center justify-between gap-1.5 border-r border-slate-200">
+                                <input
+                                  ref={editInputRef}
+                                  type="text"
+                                  value={tempNameText}
+                                  onChange={(e) => setTempNameText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") handleSaveName(emp.id);
+                                    if (e.key === "Escape") setActiveNameEdit(null);
+                                  }}
+                                  className="w-full px-2.5 py-1 border border-blue-500 rounded-lg bg-slate-50 text-slate-900 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                />
+                                <div className="flex items-center gap-0.5">
+                                  {/* Confirm checkmark */}
                                   <button
-                                    key={opt.id}
-                                    onClick={() => handleUpdateShift(emp.id, day, opt.id)}
-                                    style={{
-                                      color: opt.textHex
-                                    }}
-                                    className="w-full text-center px-2 py-2 text-[11px] font-black transition-colors flex items-center justify-center gap-1.5 cursor-pointer relative hover:bg-slate-50"
+                                    onClick={() => handleSaveName(emp.id)}
+                                    className="p-1 text-emerald-600 hover:bg-emerald-50 rounded-md transition-colors"
+                                    title="Simpan"
                                   >
-                                    <span
-                                      style={{
-                                        backgroundColor: opt.bgHex,
-                                        borderColor: opt.borderHex
-                                      }}
-                                      className="w-2.5 h-2.5 rounded-full inline-block border"
-                                    ></span>
-                                    <span>{opt.label}</span>
-                                    {opt.id === shiftId && (
-                                      <svg className="w-3.5 h-3.5 text-blue-650 absolute right-2" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                                      </svg>
-                                    )}
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+                                      <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                                    </svg>
                                   </button>
-                                ))}
+                                  {/* Delete Employee button */}
+                                  <button
+                                    onClick={() => handleDeleteEmployee(emp.id)}
+                                    className="p-1 text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                                    title="Hapus Karyawan"
+                                  >
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+                                      <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                    </svg>
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              /* Interactive employee name */
+                              <div
+                                onClick={() => openNameEdit(emp.id, emp.name)}
+                                className="flex items-center justify-between cursor-pointer text-slate-800 hover:text-blue-600 select-none group/name"
+                              >
+                                <span className="uppercase tracking-wide text-xs font-extrabold py-1.5">
+                                  {emp.name}
+                                </span>
+                                <span className="opacity-0 group-hover/name:opacity-100 transition-opacity p-1 text-slate-400">
+                                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+                                  </svg>
+                                </span>
                               </div>
                             )}
                           </td>
-                        );
-                      })}
-                    </tr>
-                  ))
-                )}
-              </tbody>
 
-            </table>
+                          {/* Day Columns */}
+                          {DAYS.map((day) => {
+                            const shiftId = emp.schedule[day] || "OFF";
+                            const shift = shiftTypes.find((s) => s.id === shiftId) || {
+                              id: shiftId,
+                              label: shiftId,
+                              bgHex: "#ffffff",
+                              textHex: "#64748b",
+                              borderHex: "#cbd5e1",
+                              printClass: ""
+                            };
+
+                            const isDropdownOpen =
+                              activeShiftDropdown?.employeeId === emp.id &&
+                              activeShiftDropdown?.day === day;
+
+                            return (
+                              <td
+                                key={day}
+                                className="p-1.5 text-center align-middle border-r border-slate-200 last:border-r-0 relative"
+                              >
+                                {/* Interactive cell container with guaranteed inline styles */}
+                                <div
+                                  onClick={() =>
+                                    setActiveShiftDropdown(
+                                      isDropdownOpen ? null : { employeeId: emp.id, day }
+                                    )
+                                  }
+                                  style={{
+                                    backgroundColor: shift.bgHex,
+                                    color: shift.textHex,
+                                    borderColor: shift.borderHex
+                                  }}
+                                  className={`mx-auto w-[92px] py-2.5 rounded-lg border text-[11px] uppercase tracking-wider text-center cursor-pointer transition-all duration-100 select-none font-black shadow-sm hover:scale-[1.02] active:scale-[0.98] ${
+                                    shift.printClass
+                                  } ${
+                                    isDropdownOpen ? "ring-2 ring-blue-500 shadow-md scale-[1.02]" : ""
+                                  }`}
+                                >
+                                  {shift.label}
+                                </div>
+
+                                {/* Dropdown Overlay Menu - conditionally opens upwards/downwards */}
+                                {isDropdownOpen && (
+                                  <div
+                                    style={{
+                                      bottom: isBottomRow ? "calc(100% + 4px)" : "auto",
+                                      top: isBottomRow ? "auto" : "calc(100% + 4px)"
+                                    }}
+                                    className="absolute left-1/2 -translate-x-1/2 w-[120px] bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-40 no-print animate-fade-in"
+                                  >
+                                    {shiftTypes.map((opt) => (
+                                      <button
+                                        key={opt.id}
+                                        onClick={() => handleUpdateShift(emp.id, day, opt.id)}
+                                        style={{
+                                          color: opt.textHex
+                                        }}
+                                        className="w-full text-center px-2 py-2 text-[11px] font-black transition-colors flex items-center justify-center gap-1.5 cursor-pointer relative hover:bg-slate-50"
+                                      >
+                                        <span
+                                          style={{
+                                            backgroundColor: opt.bgHex,
+                                            borderColor: opt.borderHex
+                                          }}
+                                          className="w-2.5 h-2.5 rounded-full inline-block border"
+                                        ></span>
+                                        <span>{opt.label}</span>
+                                        {opt.id === shiftId && (
+                                          <svg className="w-3.5 h-3.5 text-blue-650 absolute right-2" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+                                            <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                                          </svg>
+                                        )}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            )}
           </div>
         </main>
 
         {/* Dashboard Panels (Stats & Assistant warnings) */}
-        {employees.length > 0 && (
+        {!isLoading && employees.length > 0 && (
           <section className="grid grid-cols-1 lg:grid-cols-3 gap-4 md:gap-6 no-print">
             
             {/* Shift Distribution Stats */}
